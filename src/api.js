@@ -1,12 +1,12 @@
 import axios from 'axios';
 
-const API_BASE_URL = 'http://192.168.0.103:5000';
-
+//const API_BASE_URL = 'https://shera-undefensible-pseudoindependently.ngrok-free.dev';
+const API_BASE_URL ="http://127.0.0.1:5000";
 
 const api = axios.create({
   baseURL: API_BASE_URL,
   withCredentials: true,
-  timeout: 10000,
+  timeout: 90000,
 });
 
 // === Automatically attach JWT token ===
@@ -68,8 +68,12 @@ export const getBatches = (batchNumber = '') => {
   return api.get(url).then(r => r.data);
 };
 
-export const loadWorkorder = ({ workorder_name, type }) =>
-  api.post('/api/load_workorder', { workorder_name, type })
+// updated: call the working endpoint and return .data
+export const loadWorkorder = ({ batch_no }) =>
+  api.post('/api/find_mixing_sequence', { batch_no })
+     .then(r => r.data)
+     .catch(err => { throw err })
+
 
 export const confirmCompletion = () =>
   api.post('/api/confirm_completion')

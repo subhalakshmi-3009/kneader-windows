@@ -485,7 +485,10 @@ export default {
       statusInterval: null,
       transitionInterval: null,
       showingCompletion: false,
-      autoTransitionTimeout: null
+      autoTransitionTimeout: null,
+
+      hasShownSavePopup: false,
+      hasShownCompletionPopup: false
     }
   },
   computed: {
@@ -603,12 +606,43 @@ isCancelDisabled() {
     const statusResp = await getStatus();
     this.status = statusResp;
     
-    if (statusResp.steps?.length && !this.workorder) {
-      this.workorder = { 
-        name: statusResp.workorder_name, 
-        steps: statusResp.steps 
-      };
-    }
+    // convert "120 secs" → 120
+function parseSeconds(mixingTime) {
+  if (mixingTime == null) return null;
+  if (typeof mixingTime === 'number') return Math.floor(mixingTime);
+  const m = String(mixingTime).match(/(\d+)/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+if (!this.workorder) {
+
+  // CASE 1: backend already returns workorder-style steps
+  if (statusResp.steps?.length) {
+    this.workorder = {
+      name: statusResp.workorder_name,
+      steps: statusResp.steps
+    };
+  }
+
+  // CASE 2: backend returns sequence_steps (your current format)
+  else if (statusResp.sequence_steps?.length) {
+    const steps = statusResp.sequence_steps.map((s, idx) => ({
+      step_id: idx + 1,
+      mix_time_sec: parseSeconds(s.mixing_time),
+      items: (s.items || []).map(it => ({
+        item_id: String(it),
+        name: null,
+        required_weight: null
+      }))
+    }));
+
+    this.workorder = {
+      name: statusResp.workorder_name || `Workorder ${statusResp.batch_no || ''}`,
+      steps
+    };
+  }
+}
+
 
     this.batchType = statusResp.workorder_type || this.batchType;
 
@@ -911,46 +945,84 @@ async loadBatchByNumber() {
   console.log('loadBatchByNumber called with:', this.enteredBatchNumber);
   const bn = (this.enteredBatchNumber || '').trim();
   if (!bn) return;
+
+  // 🔁 New batch: reset completion popups & flags
+  this.showSavePopup = false;
+  this.showCompletionPopup = false;
+  this.hasShownSavePopup = false;
+  this.hasShownCompletionPopup = false;
+
   try {
-    const response = await loadWorkorder({
-      batchNumber: bn,
-      batchType: this.batchType   
-    });
-    if (response && response.status === 'error') {
-      this.scanResult = { status: 'error', message: response.message || 'Failed to load batch' };
+    // <-- send payload the backend expects
+    const response = await loadWorkorder({ batch_no: bn });
+    console.log('[DEBUG] loadWorkorder response:', response);
+
+    // unify error handling (old style or new style)
+    if (response && (response.error || response.status === 'error')) {
+      const msg = response.error || response.message || 'Failed to load batch';
+      this.scanResult = { status: 'error', message: msg };
       return;
     }
+
+    // --- Unified success handling: accept either workorder OR sequence_steps ---
     if (response && response.workorder) {
-      // Clear frontend state
+      // backend already returned a workorder shape
       this.scannedItems = [];
       this.prescanResults = {};
-      
-      // Set new workorder
       this.workorder = response.workorder;
-      this.selectedBatch = { batch_number: bn, name: response.workorder.name || bn };
-      
-      // Update screen state
-      this.showBatchSelection = false;
-      this.showPrescanning = true;
-      this.prescanComplete = false;
-      
-      // Save batch number to localStorage
-      localStorage.setItem('lastBatchNumber', bn);
-      
-      // ✅ FORCE STATUS UPDATE TO GET LATEST DATA
-      await this.updateStatus();
-      
-      this.$nextTick(() => { 
-        if (this.$refs.barcodeInput) this.$refs.barcodeInput.focus(); 
-      });
-    } else {
-      this.scanResult = { status: 'error', message: response.message || 'Failed to load workorder' };
+      const returnedBatch = response.batch_number || bn;
+      this.selectedBatch = { batch_number: returnedBatch, name: response.workorder.name || returnedBatch };
     }
+    else if (response && response.sequence_steps) {
+      // backend returned sequence_steps — convert to workorder.steps
+      function parseSeconds(mixingTime) {
+        if (mixingTime == null) return null;
+        if (typeof mixingTime === 'number') return Math.floor(mixingTime);
+        const m = String(mixingTime).match(/(\d+)/);
+        return m ? parseInt(m[1], 10) : null;
+      }
+
+      const steps = (response.sequence_steps || []).map((s, idx) => ({
+        step_id: idx + 1,
+        mix_time_sec: parseSeconds(s.mixing_time),
+        items: (s.items || []).map(it => ({ item_id: String(it), name: null, required_weight: null }))
+      }));
+
+      // apply into UI state exactly like existing flow
+      this.scannedItems = [];
+      this.prescanResults = {};
+      this.workorder = { name: response.workorder?.name || `Workorder ${response.batch_no || bn}`, steps };
+      const returnedBatch = response.batch_no || bn;
+      this.selectedBatch = { batch_number: returnedBatch, name: this.workorder.name || returnedBatch };
+    }
+    else {
+      // Unexpected response shape or error
+      const msg = response && (response.message || response.error) ? (response.message || response.error) : 'Failed to load workorder';
+      this.scanResult = { status: 'error', message: msg };
+      return;
+    }
+
+    // Continue the existing UI flow after successful load
+    this.showBatchSelection = false;
+    this.showPrescanning = true;
+    this.prescanComplete = false;
+
+    // Save batch number to localStorage
+    localStorage.setItem('lastBatchNumber', this.selectedBatch.batch_number || bn);
+
+    // ✅ FORCE STATUS UPDATE TO GET LATEST DATA
+    await this.updateStatus();
+
+    this.$nextTick(() => {
+      if (this.$refs.barcodeInput) this.$refs.barcodeInput.focus();
+    });
+
   } catch (err) {
     console.error('Failed to load batch:', err);
     this.scanResult = { status: 'error', message: 'Failed to load batch' };
   }
 },
+
 async completeAbortProcess() {
   console.log('Complete Abort button clicked');
   try {
@@ -1341,11 +1413,13 @@ closeWrongStagePopup() {
         step.items.every(item => item.live_status === 'DONE')
       );
       
-      if (!this.showSavePopup && !this.showCompletionPopup && isLastStep && allStepsDone) {
-        console.log("Process complete detected -> showing SAVE popup first");
-        this.showSavePopup = true;
-      }
-    }
+      if (!this.hasShownSavePopup && isLastStep && allStepsDone) {
+            console.log("Process complete detected -> showing SAVE popup (once per batch)");
+            this.showSavePopup = true;
+            this.hasShownSavePopup = true;   // 
+          }
+        }
+
 
   } catch (error) {
     console.error('Failed to update status:', error)
@@ -1541,6 +1615,7 @@ isStepReadyToLoad(stepIndex) {
       this.scanResult = { status: 'success', message: 'Workorder saved successfully!' };
       this.showSavePopup = false;
       this.showCompletionPopup = true;
+      this.hasShownCompletionPopup = true;
     } else {
       console.warn('Failed to save workorder:', response.message);
       this.scanResult = { status: 'error', message: response.message || 'Failed to save workorder' };
@@ -1588,6 +1663,8 @@ isStepReadyToLoad(stepIndex) {
       this.showPrescanning = false
       this.workorder = null
       this.enteredBatchNumber = ''
+      this.hasShownSavePopup = false
+      this.hasShownCompletionPopup = false
     } else {
       console.error("Completion confirm failed:", response.message)
     }
